@@ -3,3 +3,4 @@ node_modules/
 .claude
 steam_data/
 steam_refresh_token.txt
+data/

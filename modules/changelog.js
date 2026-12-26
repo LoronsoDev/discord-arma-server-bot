@@ -3,12 +3,17 @@
 // Formato del archivo: changelogs separados por una línea "=====", el más nuevo primero. En cada uno,
 // primera línea = título y resto = texto con <b> como único formato.
 //
+// El original va en changelog.txt y cada traducción en changelog_<idioma>.txt.
+//
 // .env: CHANGELOG_CHANNEL_ID, GIST_ID y GITHUB_TOKEN (solo permiso para gists). Si falta alguno, no se activa.
+// AZURE_TRANSLATOR_KEY es opcional (y AZURE_TRANSLATOR_REGION si el recurso no es global): sin ella no hay traducciones. Lo que no se pueda traducir sale en el idioma original.
 // Necesita "Message Content Intent" activado en el portal de Discord; si no, los mensajes llegan vacíos.
+const path = require('node:path');
 const { Routes } = require('discord.js');
+const { Translator, LANGUAGES } = require('../lib/translator');
 
 const CHECK_INTERVAL = 5 * 60_000;
-const GIST_FILE = 'changelog.txt';
+const CACHE_FILE = path.join(__dirname, '..', 'data', 'translations.json');
 const SEPARATOR = '\n=====\n';
 const MAX_ENTRIES = 10;
 const MAX_BYTES = 5500; // por changelog
@@ -68,7 +73,33 @@ function buildHistory(messages) {
     if (history.length === MAX_ENTRIES || bytes > MAX_HISTORY_BYTES) break;
     history.push(changelog);
   }
-  return history.join(SEPARATOR);
+  return history;
+}
+
+// { idioma: texto del archivo }. Un fallo del traductor corta el intento: lo que falte sale sin traducir y se
+// reintenta en la siguiente comprobación.
+async function translateHistory(history, translator) {
+  const files = {};
+  let failure = null;
+  for (const language of Object.keys(LANGUAGES)) {
+    const entries = [];
+    for (const changelog of history) {
+      const [title, ...lines] = changelog.split('\n');
+      let entry = changelog;
+      if (!failure) {
+        try {
+          entry = `${title} (auto)\n${await translator.translate(lines.join('\n'), language)}`;
+        } catch (err) {
+          failure = err;
+        }
+      }
+      entries.push(entry);
+    }
+    files[language] = entries.join(SEPARATOR);
+  }
+  translator.save(history.map((changelog) => changelog.split('\n').slice(1).join('\n')));
+  if (failure) console.error(`[changelog] Traducción incompleta: ${failure.message}`);
+  return files;
 }
 
 async function readMessages(client, channelId) {
@@ -83,7 +114,7 @@ async function readMessages(client, channelId) {
   return withText;
 }
 
-async function saveGist(gistId, token, content) {
+async function saveGist(gistId, token, files) {
   const response = await fetch(`https://api.github.com/gists/${gistId}`, {
     method: 'PATCH',
     headers: {
@@ -91,8 +122,8 @@ async function saveGist(gistId, token, content) {
       Accept: 'application/vnd.github+json',
       'User-Agent': 'discord-arma-bot',
     },
-    body: JSON.stringify({ files: { [GIST_FILE]: { content } } }),
-    signal: AbortSignal.timeout(15_000),
+    body: JSON.stringify({ files }),
+    signal: AbortSignal.timeout(30_000),
   });
   if (!response.ok) throw new Error(`GitHub respondió ${response.status}`);
 }
@@ -104,17 +135,38 @@ async function start(client) {
     return;
   }
 
-  let saved = null;
-  const check = async () => {
-    try {
-      const changelog = buildHistory(await readMessages(client, channelId));
-      if (!changelog || changelog === saved) return;
+  const { AZURE_TRANSLATOR_KEY: key, AZURE_TRANSLATOR_REGION: region } = process.env;
+  const translator = key ? new Translator({ key, region }, CACHE_FILE) : null;
+  if (!translator) console.log('[changelog] Sin traducciones: falta AZURE_TRANSLATOR_KEY en .env');
 
-      await saveGist(gistId, token, changelog);
-      saved = changelog;
-      console.log('[changelog] Actualizado');
+  const saved = {};
+  const saveChanged = async (contents) => {
+    const changed = Object.entries(contents).filter(([file, content]) => saved[file] !== content);
+    if (changed.length === 0) return;
+
+    await saveGist(gistId, token, Object.fromEntries(changed.map(([file, content]) => [file, { content }])));
+    Object.assign(saved, Object.fromEntries(changed));
+    console.log(`[changelog] Actualizado: ${changed.map(([file]) => file).join(', ')}`);
+  };
+
+  let busy = false;
+  const check = async () => {
+    if (busy) return;
+    busy = true;
+    try {
+      const history = buildHistory(await readMessages(client, channelId));
+      if (history.length === 0) return;
+
+      // Primero el original, para que no dependa de las traducciones.
+      await saveChanged({ 'changelog.txt': history.join(SEPARATOR) });
+      if (!translator) return;
+
+      const files = await translateHistory(history, translator);
+      await saveChanged(Object.fromEntries(Object.entries(files).map(([language, text]) => [`changelog_${language}.txt`, text])));
     } catch (err) {
       console.error(`[changelog] ${err.message}`);
+    } finally {
+      busy = false;
     }
   };
 
@@ -122,4 +174,4 @@ async function start(client) {
   setInterval(check, CHECK_INTERVAL);
 }
 
-module.exports = { name: 'changelog', start, cleanText, buildChangelog, buildHistory, readMessages };
+module.exports = { name: 'changelog', start, cleanText, buildChangelog, buildHistory, readMessages, translateHistory };
